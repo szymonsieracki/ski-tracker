@@ -8,24 +8,71 @@ struct Coord: Codable {
     var cl: CLLocationCoordinate2D { .init(latitude: lat, longitude: lon) }
 }
 
+/// Środek linii (do umieszczenia etykiety).
+func midCoord(_ c: [Coord]) -> CLLocationCoordinate2D { c[c.count / 2].cl }
+
 struct Piste: Identifiable, Codable {
     var id: Int
     var name: String
+    var ref: String?         // numer trasy z OpenStreetMap, np. "25"
     var difficulty: String   // novice, easy, intermediate, advanced, expert
     var coords: [Coord]
+
+    /// Oficjalna trasa z planu ośrodka dopasowana po nazwie (i długości).
+    var official: OfficialPiste? { Resort.piste(id: id, name: name, coords: coords) }
+
+    /// Krótka etykieta na mapie: oficjalny numer trasy, a gdy brak dopasowania – `ref` z OpenStreetMap.
+    var label: String? {
+        if let o = official { return o.num }
+        guard let r = ref?.trimmingCharacters(in: .whitespaces), !r.isEmpty else { return nil }
+        return String(r.prefix(5))
+    }
+
+    /// Trudność jak na planie ośrodka (niebieska / czerwona / czarna), a bez dopasowania – z OSM.
+    var effectiveDifficulty: String {
+        guard let o = official else { return difficulty }
+        switch o.color {
+        case "k": return "advanced"
+        case "r": return "intermediate"
+        case "o": return "snowpark"
+        default: return "easy"
+        }
+    }
+
+    /// Nazwa do wyświetlania, np. "70 Spinale Direttissima".
+    var displayName: String { official.map { "\($0.num) \($0.name)" } ?? name }
+    var mid: CLLocationCoordinate2D { midCoord(coords) }
 }
 
 struct Lift: Identifiable, Codable {
     var id: Int
     var name: String
+    var ref: String?
     var kind: String
     var coords: [Coord]
+
+    var official: OfficialLift? { Resort.lift(id: id, name: name, coords: coords) }
+
+    var displayName: String { official.map { "\($0.num) \($0.name)" } ?? name }
+
+    /// Etykieta na mapie: "31 Pradalago" (oficjalny numer + nazwa bez "Express"),
+    /// a bez dopasowania – nazwa z OSM bez przedrostka typu ("Cabinovia Grostè" -> "Grostè").
+    var label: String {
+        if let o = official { return "\(o.num) " + o.name.replacingOccurrences(of: " Express", with: "") }
+        var n = name == "Bez nazwy" ? (ref ?? "") : name
+        for pre in ["Cabinovia ", "Telecabina ", "Seggiovia ", "Telemix ", "Ovovia ", "Funivia ", "Skilift ", "Sciovia ", "Tapis roulant ", "Tapis "] {
+            if n.lowercased().hasPrefix(pre.lowercased()) { n = String(n.dropFirst(pre.count)); break }
+        }
+        return n.trimmingCharacters(in: .whitespaces)
+    }
+    var mid: CLLocationCoordinate2D { midCoord(coords) }
 }
 
 struct SkiMapData: Codable {
     var pistes: [Piste]
     var lifts: [Lift]
     var fetched: Date
+    var version: Int?        // 2 = zawiera numery tras (ref)
 }
 
 @MainActor
@@ -47,7 +94,7 @@ final class SkiMapStore: ObservableObject {
            let cached = try? JSONDecoder().decode(SkiMapData.self, from: d) {
             data = cached
         }
-        let stale = data.map { Date().timeIntervalSince($0.fetched) > 30 * 86400 } ?? true
+        let stale = data.map { Date().timeIntervalSince($0.fetched) > 30 * 86400 || $0.version != 2 } ?? true
         guard force || stale else { return }
         loading = true; error = nil
         defer { loading = false }
@@ -56,7 +103,7 @@ final class SkiMapStore: ObservableObject {
             data = fresh
             try? JSONEncoder().encode(fresh).write(to: cacheURL, options: .atomic)
         } catch {
-            self.error = "Nie udało się pobrać mapy tras: \(error.localizedDescription)"
+            self.error = "Nie udało się pobrać mapy tras (serwer map jest przeciążony?). Spróbuj ponownie za chwilę przyciskiem ↻."
         }
     }
 
@@ -73,23 +120,41 @@ final class SkiMapStore: ObservableObject {
     private func fetch() async throws -> SkiMapData {
         let lifts = "chair_lift|gondola|cable_car|mixed_lift|drag_lift|t-bar|j-bar|platter|magic_carpet|rope_tow"
         let query = """
-        [out:json][timeout:90];
+        [out:json][timeout:60];
         (
           way["piste:type"="downhill"](\(bbox));
           way["aerialway"~"^(\(lifts))$"](\(bbox));
         );
         out tags geom;
         """
-        var req = URLRequest(url: URL(string: "https://overpass-api.de/api/interpreter")!)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 100
-        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        req.setValue("SkiTracker/1.0", forHTTPHeaderField: "User-Agent")
+        // publiczne serwery Overpass bywają przeciążone (HTTP 502/429) – próbujemy kolejno kilku
+        let endpoints = ["https://overpass-api.de/api/interpreter",
+                         "https://overpass.private.coffee/api/interpreter",
+                         "https://overpass.kumi.systems/api/interpreter",
+                         "https://maps.mail.ru/osm/tools/overpass/api/interpreter"]
         let enc = query.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
-        req.httpBody = "data=\(enc)".data(using: .utf8)
-
-        let (d, resp) = try await URLSession.shared.data(for: req)
-        guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        var received: Data?
+        var lastError: Error = URLError(.badServerResponse)
+        outer: for ep in endpoints {
+            for attempt in 1...2 {
+                var req = URLRequest(url: URL(string: ep)!)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 80
+                req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                req.setValue("SkiTracker/1.0", forHTTPHeaderField: "User-Agent")
+                req.httpBody = "data=\(enc)".data(using: .utf8)
+                do {
+                    let (data, resp) = try await URLSession.shared.data(for: req)
+                    guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+                    received = data
+                    break outer
+                } catch {
+                    lastError = error
+                    if attempt == 1 { try? await Task.sleep(nanoseconds: 2_000_000_000) }
+                }
+            }
+        }
+        guard let d = received else { throw lastError }
         let r = try JSONDecoder().decode(Resp.self, from: d)
 
         var pistes: [Piste] = [], liftList: [Lift] = []
@@ -98,13 +163,13 @@ final class SkiMapStore: ObservableObject {
             let coords = g.map { Coord(lat: $0.lat, lon: $0.lon) }
             let name = t["name"] ?? t["piste:name"] ?? t["ref"] ?? "Bez nazwy"
             if t["piste:type"] == "downhill" {
-                pistes.append(Piste(id: e.id, name: name,
+                pistes.append(Piste(id: e.id, name: name, ref: t["piste:ref"] ?? t["ref"],
                                     difficulty: t["piste:difficulty"] ?? "unknown", coords: coords))
             } else if let k = t["aerialway"] {
-                liftList.append(Lift(id: e.id, name: name, kind: k, coords: coords))
+                liftList.append(Lift(id: e.id, name: t["name"] ?? "Bez nazwy", ref: t["ref"], kind: k, coords: coords))
             }
         }
-        return SkiMapData(pistes: pistes, lifts: liftList, fetched: Date())
+        return SkiMapData(pistes: pistes, lifts: liftList, fetched: Date(), version: 2)
     }
 }
 
@@ -137,8 +202,8 @@ enum Matcher {
     static func names(for seg: Segment, map: SkiMapData?) -> String? {
         guard let map, seg.points.count > 2 else { return nil }
         let lines: [(String, [Coord])] = seg.kind == .run
-            ? map.pistes.map { ($0.name, $0.coords) }
-            : map.lifts.map { ($0.name, $0.coords) }
+            ? map.pistes.map { ($0.displayName, $0.coords) }
+            : map.lifts.map { ($0.displayName, $0.coords) }
         let limit = seg.kind == .run ? 35.0 : 50.0
         let step = max(1, seg.points.count / 15)
         let samples = stride(from: 0, to: seg.points.count, by: step).map { seg.points[$0] }
